@@ -131,8 +131,13 @@ pub fn start_native_mirror(
     // Use H.264 for pure-Rust OpenH264 decoding and disable audio for minimal latency.
     native_opts.video_codec = "h264".to_string();
     native_opts.audio = false;
+    // Keep sharp resolution: max_size applies to the LONGEST edge!
+    // (1080 would shrink a 1080x2392 phone down to 488x1080 = blurry!)
     if native_opts.max_size.is_none() {
-        native_opts.max_size = Some(1080);
+        native_opts.max_size = Some(1920);
+    }
+    if native_opts.video_bit_rate.is_none() {
+        native_opts.video_bit_rate = Some(12_000_000);
     }
 
     let dev_adb = AdbClient::with_path(adb.adb_path().to_path_buf(), Some(serial.to_string()));

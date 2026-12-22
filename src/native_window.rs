@@ -1,5 +1,6 @@
 //! Native Win32 display window & direct mouse/touch/scroll input.
-//! Zero SDL3, zero external crates — calls `user32.dll` / `gdi32.dll` / `kernel32.dll` directly.
+//! Features: DPI-aware crisp rendering, HALFTONE filtering, aspect-ratio letterboxing,
+//! auto-resize on portrait/landscape rotation, and exact touch coordinate mapping.
 
 #[cfg(windows)]
 mod win {
@@ -35,6 +36,7 @@ mod win {
     const WM_PAINT: u32 = 0x000F;
     const WM_CLOSE: u32 = 0x0010;
     const WM_QUIT: u32 = 0x0012;
+    const WM_ERASEBKGND: u32 = 0x0014;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
@@ -45,7 +47,12 @@ mod win {
     const DIB_RGB_COLORS: u32 = 0;
     const SRCCOPY: Dword = 0x00CC_0020;
     const BI_RGB: Dword = 0;
-    const COLORONCOLOR: i32 = 3;
+    const HALFTONE: i32 = 4;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const BLACK_BRUSH: i32 = 4;
 
     const AMOTION_EVENT_BUTTON_PRIMARY: u32 = 1;
 
@@ -127,6 +134,7 @@ mod win {
 
     #[link(name = "user32")]
     extern "system" {
+        fn SetProcessDPIAware() -> Bool;
         fn LoadIconW(instance: Hinstance, icon_name: *const u16) -> Hcursor;
         fn RegisterClassExW(wc: *const WndClassExW) -> Atom;
         fn CreateWindowExW(
@@ -156,17 +164,23 @@ mod win {
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
         fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> Hdc;
         fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> Bool;
+        fn FillRect(hdc: Hdc, rect: *const Rect, hbr: Hbrush) -> i32;
         fn SetCapture(hwnd: Hwnd) -> Hwnd;
         fn ReleaseCapture() -> Bool;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn AdjustWindowRect(rect: *mut Rect, style: Dword, menu: Bool) -> Bool;
         fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> Bool;
+        fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> Bool;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: Bool) -> Bool;
     }
 
     #[link(name = "gdi32")]
     extern "system" {
+        fn GetStockObject(index: i32) -> Hbrush;
         fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+        fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, prev: *mut PointW) -> Bool;
         fn StretchDIBits(
             hdc: Hdc,
             x_dest: i32,
@@ -199,8 +213,42 @@ mod win {
         frame: Arc<Mutex<SharedFrame>>,
         device_w: u16,
         device_h: u16,
+        last_aspect_w: u32,
+        last_aspect_h: u32,
         mouse_down: bool,
         closed: bool,
+    }
+
+    /// Compute aspect-ratio-preserving destination rect inside client area `(cw, ch)`.
+    fn letterbox_rect(cw: i32, ch: i32, fw: u32, fh: u32) -> (i32, i32, i32, i32) {
+        if fw == 0 || fh == 0 || cw <= 0 || ch <= 0 {
+            return (0, 0, cw.max(1), ch.max(1));
+        }
+        let scale_x = cw as f64 / fw as f64;
+        let scale_y = ch as f64 / fh as f64;
+        let scale = scale_x.min(scale_y);
+        let dw = (fw as f64 * scale).round().max(1.0) as i32;
+        let dh = (fh as f64 * scale).round().max(1.0) as i32;
+        let ox = (cw - dw) / 2;
+        let oy = (ch - dh) / 2;
+        (ox, oy, dw, dh)
+    }
+
+    /// Compute a comfortable initial/rotated window client size fitting the monitor.
+    fn fit_window_size(fw: u32, fh: u32) -> (i32, i32) {
+        if fw == 0 || fh == 0 {
+            return (420, 900);
+        }
+        let (scr_w, scr_h) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSCREEN).max(800),
+                GetSystemMetrics(SM_CYSCREEN).max(600),
+            )
+        };
+        let max_w = (scr_w as f64 * 0.85) as i32;
+        let max_h = (scr_h as f64 * 0.85) as i32;
+        let (_, _, dw, dh) = letterbox_rect(max_w, max_h, fw, fh);
+        (dw.max(240), dh.max(240))
     }
 
     impl WindowState {
@@ -216,12 +264,16 @@ mod win {
             unsafe {
                 GetClientRect(hwnd, &mut rect);
             }
-            let cw = (rect.right - rect.left).max(1) as f32;
-            let ch = (rect.bottom - rect.top).max(1) as f32;
+            let cw = (rect.right - rect.left).max(1);
+            let ch = (rect.bottom - rect.top).max(1);
+            let (ox, oy, dw_rect, dh_rect) =
+                letterbox_rect(cw, ch, self.device_w as u32, self.device_h as u32);
+            let rel_x = (x - ox).clamp(0, dw_rect - 1) as f32;
+            let rel_y = (y - oy).clamp(0, dh_rect - 1) as f32;
             let dw = self.device_w.max(1);
             let dh = self.device_h.max(1);
-            let dx = ((x as f32 / cw) * dw as f32).clamp(0.0, (dw - 1) as f32) as i32;
-            let dy = ((y as f32 / ch) * dh as f32).clamp(0.0, (dh - 1) as f32) as i32;
+            let dx = ((rel_x / dw_rect as f32) * dw as f32).clamp(0.0, (dw - 1) as f32) as i32;
+            let dy = ((rel_y / dh_rect as f32) * dh as f32).clamp(0.0, (dh - 1) as f32) as i32;
             Some(Position::new(dx, dy, dw, dh))
         }
 
@@ -255,11 +307,15 @@ mod win {
                 PostQuitMessage(0);
                 0
             }
-            WM_SIZE => 0,
+            WM_ERASEBKGND => 1,
+            WM_SIZE => {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
             WM_PAINT => {
                 let mut ps = std::mem::zeroed::<PaintStruct>();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                blit_frame(hwnd, hdc, &state.frame);
+                blit_frame(hwnd, hdc, &state.frame, true);
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -336,7 +392,7 @@ mod win {
         }
     }
 
-    fn blit_frame(hwnd: Hwnd, hdc: Hdc, shared: &Arc<Mutex<SharedFrame>>) {
+    fn blit_frame(hwnd: Hwnd, hdc: Hdc, shared: &Arc<Mutex<SharedFrame>>, clear_bars: bool) {
         let Ok(mut frame) = shared.lock() else {
             return;
         };
@@ -351,8 +407,26 @@ mod win {
         };
         unsafe {
             GetClientRect(hwnd, &mut rect);
-            let dw = (rect.right - rect.left).max(1);
-            let dh = (rect.bottom - rect.top).max(1);
+            let cw = (rect.right - rect.left).max(1);
+            let ch = (rect.bottom - rect.top).max(1);
+            let (ox, oy, dw, dh) = letterbox_rect(cw, ch, frame.width, frame.height);
+
+            if clear_bars && (ox > 0 || oy > 0) {
+                let black = GetStockObject(BLACK_BRUSH);
+                if ox > 0 {
+                    let left_bar = Rect { left: 0, top: 0, right: ox, bottom: ch };
+                    let right_bar = Rect { left: ox + dw, top: 0, right: cw, bottom: ch };
+                    FillRect(hdc, &left_bar, black);
+                    FillRect(hdc, &right_bar, black);
+                }
+                if oy > 0 {
+                    let top_bar = Rect { left: 0, top: 0, right: cw, bottom: oy };
+                    let bot_bar = Rect { left: 0, top: oy + dh, right: cw, bottom: ch };
+                    FillRect(hdc, &top_bar, black);
+                    FillRect(hdc, &bot_bar, black);
+                }
+            }
+
             let bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
                     bi_size: std::mem::size_of::<BitmapInfoHeader>() as Dword,
@@ -370,11 +444,12 @@ mod win {
                 },
                 bmi_colors: [0],
             };
-            SetStretchBltMode(hdc, COLORONCOLOR);
+            SetStretchBltMode(hdc, HALFTONE);
+            SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
             StretchDIBits(
                 hdc,
-                0,
-                0,
+                ox,
+                oy,
                 dw,
                 dh,
                 0,
@@ -408,6 +483,9 @@ mod win {
             frame: Arc<Mutex<SharedFrame>>,
         ) -> Option<Self> {
             unsafe {
+                // Prevent Windows DWM scaling blur on 125%/150% laptop displays.
+                SetProcessDPIAware();
+
                 let h_instance = GetModuleHandleW(ptr::null());
                 let class_name = to_wide("PhoneMirrorNativeWindow");
                 let h_icon = LoadIconW(h_instance, 1usize as *const u16);
@@ -420,18 +498,19 @@ mod win {
                     h_instance,
                     h_icon,
                     h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-                    hbr_background: ptr::null_mut(),
+                    hbr_background: GetStockObject(BLACK_BRUSH),
                     lpsz_menu_name: ptr::null(),
                     lpsz_class_name: class_name.as_ptr(),
                     h_icon_sm: h_icon,
                 };
                 RegisterClassExW(&wc);
 
+                let (client_w, client_h) = fit_window_size(init_w.max(1) as u32, init_h.max(1) as u32);
                 let mut rect = Rect {
                     left: 0,
                     top: 0,
-                    right: init_w.max(240),
-                    bottom: init_h.max(400),
+                    right: client_w,
+                    bottom: client_h,
                 };
                 AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
 
@@ -459,6 +538,8 @@ mod win {
                     frame,
                     device_w: init_w.max(1) as u16,
                     device_h: init_h.max(1) as u16,
+                    last_aspect_w: 0,
+                    last_aspect_h: 0,
                     mouse_down: false,
                     closed: false,
                 });
@@ -482,6 +563,41 @@ mod win {
             }
         }
 
+        /// Automatically adjust window size whenever the phone resolution/orientation changes.
+        fn maybe_resize_for_frame(&mut self, fw: u32, fh: u32) {
+            if fw == 0 || fh == 0 {
+                return;
+            }
+            if fw == self.state.last_aspect_w && fh == self.state.last_aspect_h {
+                return;
+            }
+            self.state.last_aspect_w = fw;
+            self.state.last_aspect_h = fh;
+            self.state.device_w = fw as u16;
+            self.state.device_h = fh as u16;
+
+            let (cw, ch) = fit_window_size(fw, fh);
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: cw,
+                bottom: ch,
+            };
+            unsafe {
+                AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER,
+                );
+                InvalidateRect(self.hwnd, ptr::null(), 0);
+            }
+        }
+
         /// Process pending Win32 events and present the latest decoded frame.
         /// Returns `false` once the user closes the window.
         pub fn pump_and_present(&mut self) -> bool {
@@ -497,11 +613,19 @@ mod win {
                 if self.state.closed {
                     return false;
                 }
-                let is_dirty = self.state.frame.lock().map(|f| f.dirty).unwrap_or(false);
-                if is_dirty {
+                let frame_info = self
+                    .state
+                    .frame
+                    .lock()
+                    .ok()
+                    .filter(|f| f.dirty)
+                    .map(|f| (f.width, f.height));
+
+                if let Some((fw, fh)) = frame_info {
+                    self.maybe_resize_for_frame(fw, fh);
                     let hdc = GetDC(self.hwnd);
                     if !hdc.is_null() {
-                        blit_frame(self.hwnd, hdc, &self.state.frame);
+                        blit_frame(self.hwnd, hdc, &self.state.frame, true);
                         ReleaseDC(self.hwnd, hdc);
                     }
                 }
