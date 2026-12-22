@@ -1,0 +1,9 @@
+/target/
+/dist/
+/build/
+/.gradle/
+/local.properties
+/server/build/
+*.h264
+*.mp4
+*.log
