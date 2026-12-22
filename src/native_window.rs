@@ -47,6 +47,7 @@ mod win {
     const DIB_RGB_COLORS: u32 = 0;
     const SRCCOPY: Dword = 0x00CC_0020;
     const BI_RGB: Dword = 0;
+    const COLORONCOLOR: i32 = 3;
     const HALFTONE: i32 = 4;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
@@ -444,8 +445,16 @@ mod win {
                 },
                 bmi_colors: [0],
             };
-            SetStretchBltMode(hdc, HALFTONE);
-            SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
+            // Fast COLORONCOLOR blit when near 1:1 (saves ~15-30ms CPU/frame vs HALFTONE);
+            // only use HALFTONE when downscaling heavily.
+            let heavy_downscale = (frame.width as f32 > dw as f32 * 1.45)
+                || (frame.height as f32 > dh as f32 * 1.45);
+            if heavy_downscale {
+                SetStretchBltMode(hdc, HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
+            } else {
+                SetStretchBltMode(hdc, COLORONCOLOR);
+            }
             StretchDIBits(
                 hdc,
                 ox,
@@ -599,19 +608,22 @@ mod win {
         }
 
         /// Process pending Win32 events and present the latest decoded frame.
-        /// Returns `false` once the user closes the window.
-        pub fn pump_and_present(&mut self) -> bool {
+        /// Returns:
+        /// - `Some(true)` if a new frame was presented
+        /// - `Some(false)` if idle
+        /// - `None` if the user closed the window
+        pub fn pump_and_present(&mut self) -> Option<bool> {
             unsafe {
                 let mut msg = std::mem::zeroed::<Msg>();
                 while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_QUIT {
-                        return false;
+                        return None;
                     }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
                 if self.state.closed {
-                    return false;
+                    return None;
                 }
                 let frame_info = self
                     .state
@@ -628,9 +640,10 @@ mod win {
                         blit_frame(self.hwnd, hdc, &self.state.frame, true);
                         ReleaseDC(self.hwnd, hdc);
                     }
+                    return Some(true);
                 }
             }
-            true
+            Some(false)
         }
     }
 

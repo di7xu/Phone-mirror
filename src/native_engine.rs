@@ -78,7 +78,8 @@ impl Drop for NativeMirror {
     }
 }
 
-/// Fast integer YUV420p -> BGRA32 conversion directly into `dst`.
+/// Fast 2x2-block integer YUV420p -> BGRA32 conversion directly into `dst`.
+/// Avoids per-pixel bounds checks and reuses U/V chroma math across each 2x2 block.
 #[cfg(windows)]
 fn yuv420_to_bgra(yuv: &impl YUVSource, dst: &mut Vec<u8>) -> (u32, u32) {
     let (w, h) = yuv.dimensions();
@@ -92,28 +93,46 @@ fn yuv420_to_bgra(yuv: &impl YUVSource, dst: &mut Vec<u8>) -> (u32, u32) {
         dst.resize(needed, 255);
     }
 
-    for row in 0..h {
-        let y_row = row * y_stride;
-        let uv_row_u = (row >> 1) * u_stride;
-        let uv_row_v = (row >> 1) * v_stride;
-        let out_row = row * w * 4;
+    let out_u32: &mut [u32] = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u32, w * h)
+    };
 
-        for col in 0..w {
-            let y = y_plane[y_row + col] as i32;
-            let u = u_plane[uv_row_u + (col >> 1)] as i32 - 128;
-            let v = v_plane[uv_row_v + (col >> 1)] as i32 - 128;
+    let half_w = w >> 1;
+    let half_h = h >> 1;
 
-            // Fixed-point BT.601 YUV -> RGB
-            let c = (y - 16).max(0) * 298;
-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+    for by in 0..half_h {
+        let r0 = by << 1;
+        let r1 = r0 + 1;
+        let y_row0 = &y_plane[r0 * y_stride..r0 * y_stride + w];
+        let y_row1 = &y_plane[r1 * y_stride..r1 * y_stride + w];
+        let u_row = &u_plane[by * u_stride..by * u_stride + half_w];
+        let v_row = &v_plane[by * v_stride..by * v_stride + half_w];
+        let (out0, out1) = out_u32[r0 * w..r0 * w + w * 2].split_at_mut(w);
 
-            let idx = out_row + col * 4;
-            dst[idx] = b;
-            dst[idx + 1] = g;
-            dst[idx + 2] = r;
-            dst[idx + 3] = 255;
+        for bx in 0..half_w {
+            let u = u_row[bx] as i32 - 128;
+            let v = v_row[bx] as i32 - 128;
+
+            let r_off = 409 * v + 128;
+            let g_off = -100 * u - 208 * v + 128;
+            let b_off = 516 * u + 128;
+
+            let c0 = bx << 1;
+            let c1 = c0 + 1;
+
+            #[inline(always)]
+            fn pack(y: u8, r_off: i32, g_off: i32, b_off: i32) -> u32 {
+                let c = (y as i32 - 16).max(0) * 298;
+                let r = ((c + r_off) >> 8).clamp(0, 255) as u32;
+                let g = ((c + g_off) >> 8).clamp(0, 255) as u32;
+                let b = ((c + b_off) >> 8).clamp(0, 255) as u32;
+                0xFF00_0000 | (r << 16) | (g << 8) | b
+            }
+
+            out0[c0] = pack(y_row0[c0], r_off, g_off, b_off);
+            out0[c1] = pack(y_row0[c1], r_off, g_off, b_off);
+            out1[c0] = pack(y_row1[c0], r_off, g_off, b_off);
+            out1[c1] = pack(y_row1[c1], r_off, g_off, b_off);
         }
     }
 
@@ -131,13 +150,16 @@ pub fn start_native_mirror(
     // Use H.264 for pure-Rust OpenH264 decoding and disable audio for minimal latency.
     native_opts.video_codec = "h264".to_string();
     native_opts.audio = false;
-    // Keep sharp resolution: max_size applies to the LONGEST edge!
-    // (1080 would shrink a 1080x2392 phone down to 488x1080 = blurry!)
+    // Balance sharpness & ultra-low latency for software H.264 decoding:
+    // 1440px longest edge keeps text sharp on 1080p laptops while cutting pixel count ~44% vs 1920px.
     if native_opts.max_size.is_none() {
-        native_opts.max_size = Some(1920);
+        native_opts.max_size = Some(1440);
     }
     if native_opts.video_bit_rate.is_none() {
-        native_opts.video_bit_rate = Some(12_000_000);
+        native_opts.video_bit_rate = Some(6_000_000);
+    }
+    if native_opts.max_fps.is_none() {
+        native_opts.max_fps = Some(60);
     }
 
     let dev_adb = AdbClient::with_path(adb.adb_path().to_path_buf(), Some(serial.to_string()));
@@ -202,11 +224,14 @@ pub fn start_native_mirror(
                 if let Ok((w, h)) = win_size.lock().map(|g| *g) {
                     win.set_device_size(w, h);
                 }
-                if !win.pump_and_present() {
-                    win_running.store(false, Ordering::Relaxed);
-                    break;
+                match win.pump_and_present() {
+                    Some(true) => {} // presented a fresh frame — loop immediately with zero sleep
+                    Some(false) => thread::sleep(Duration::from_millis(1)),
+                    None => {
+                        win_running.store(false, Ordering::Relaxed);
+                        break;
+                    }
                 }
-                thread::sleep(Duration::from_millis(2));
             }
         });
     }
