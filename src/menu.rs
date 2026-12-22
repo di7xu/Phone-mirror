@@ -1,19 +1,40 @@
-//! Clean terminal auto-mirror & live numbered menu for Phone Mirror.
+//! Clean, zero-lag GPU (D3D11VA) terminal launcher & live numbered menu for Phone Mirror.
 
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 use crate::adb::{AdbClient, AdbDevice};
-use crate::control_msg::{ControlMsg, KeyEventAction};
-use crate::embedded_adb::ensure_server_extracted;
+use crate::embedded_adb::ensure_gpu_engine_extracted;
 use crate::error::Result;
-#[cfg(windows)]
-use crate::native_engine::{start_native_mirror, NativeMirror};
 use crate::options::Options;
+use crate::presets::all_presets;
 
 const GITHUB_URL: &str = "https://github.com/di7xu/Phone-mirror";
 const PROFILE_URL: &str = "https://github.com/di7xu";
+
+struct ActiveMirror {
+    label: String,
+    serial: String,
+    child: Child,
+}
+
+impl ActiveMirror {
+    fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ActiveMirror {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 #[cfg(windows)]
 fn set_console_title(title: &str) {
@@ -25,7 +46,6 @@ fn set_console_title(title: &str) {
     unsafe {
         SetConsoleTitleW(wide.as_ptr());
     }
-    // Also set ANSI OSC title for Windows Terminal tabs.
     print!("\x1b]0;{title}\x07");
     let _ = io::stdout().flush();
 }
@@ -50,13 +70,60 @@ fn print_banner() {
     println!("  +--------------------------------------------------+");
 }
 
-fn find_server_jar(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        if p.exists() {
-            return Some(p.to_path_buf());
+fn spawn_gpu_mirror(
+    engine_exe: &Path,
+    serial: Option<&str>,
+    model: Option<&str>,
+    extra_args: &[&str],
+    label: &str,
+) -> Result<ActiveMirror> {
+    let mut cmd = Command::new(engine_exe);
+    let is_otg = extra_args.iter().any(|a| *a == "--otg");
+    if !is_otg {
+        if let Some(s) = serial {
+            cmd.arg("-s").arg(s);
         }
     }
-    ensure_server_extracted()
+    let title = match model {
+        Some(m) if !m.is_empty() => format!("Phone Mirror — {m}"),
+        _ => "Phone Mirror".to_string(),
+    };
+    cmd.arg("--window-title").arg(&title);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    // Silence noisy child stdout/stderr so our terminal menu stays crisp.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let child = cmd.spawn()?;
+    Ok(ActiveMirror {
+        label: label.to_string(),
+        serial: serial.unwrap_or("OTG").to_string(),
+        child,
+    })
+}
+
+fn start_or_restart(
+    active: &mut Option<ActiveMirror>,
+    engine_exe: Option<&Path>,
+    serial: Option<&str>,
+    model: Option<&str>,
+    args: &[&str],
+    label: &str,
+) -> String {
+    let Some(exe) = engine_exe else {
+        return "[err] GPU engine could not be extracted.".to_string();
+    };
+    if let Some(ref mut prev) = active {
+        prev.stop();
+    }
+    *active = None;
+    match spawn_gpu_mirror(exe, serial, model, args, label) {
+        Ok(m) => {
+            *active = Some(m);
+            format!("[ok] Started {label}")
+        }
+        Err(e) => format!("[err] {e}"),
+    }
 }
 
 fn print_devices(devices: &[AdbDevice]) {
@@ -83,6 +150,7 @@ fn print_waiting_menu(devices: &[AdbDevice], last_msg: &str) {
     println!("  [1]  Check / Detect USB Phone");
     println!("  [2]  Connect Wireless (IP:Port)");
     println!("  [3]  Pair Android 11+ (No USB)");
+    println!("  [4]  OTG Control (No USB Debugging)");
     println!("  [q]  Quit");
     println!("  --------------------------------------------------");
     if !last_msg.is_empty() {
@@ -91,24 +159,18 @@ fn print_waiting_menu(devices: &[AdbDevice], last_msg: &str) {
     }
 }
 
-#[cfg(windows)]
-fn print_menu(active: &mut Option<NativeMirror>, devices: &[AdbDevice], last_msg: &str) {
+fn print_menu(active: &mut Option<ActiveMirror>, devices: &[AdbDevice], last_msg: &str) {
     print_banner();
-    let running_info = active.as_ref().and_then(|m| {
+    let running_info = active.as_mut().and_then(|m| {
         if m.is_running() {
-            let rec = if m.recording.load(Ordering::Relaxed) {
-                "ON"
-            } else {
-                "OFF"
-            };
-            Some((m.device_name.clone(), m.serial.clone(), rec))
+            Some((m.label.clone(), m.serial.clone()))
         } else {
             None
         }
     });
     match running_info {
-        Some((name, serial, rec)) => {
-            println!("  Status  : LIVE -> {name} ({serial}) | Rec: {rec}");
+        Some((label, serial)) => {
+            println!("  Status  : LIVE -> {label} ({serial})");
         }
         None => {
             *active = None;
@@ -117,44 +179,27 @@ fn print_menu(active: &mut Option<NativeMirror>, devices: &[AdbDevice], last_msg
     }
     print_devices(devices);
     println!("  --------------------------------------------------");
-    println!("  [1]  Screen OFF (mirror keeps running)");
-    println!("  [2]  Screen ON");
-    println!("  [3]  Rotate Device");
-    println!("  [4]  Back / Wake Screen");
-    println!("  [5]  Notification Panel");
-    println!("  [6]  Settings Panel");
-    println!("  [7]  Collapse Panels");
-    println!("  [8]  Reset Video");
-    println!("  [9]  Toggle Recording (record.h264)");
+    println!("  [1]  Normal Mirror (GPU, Zero Lag)");
+    println!("  [2]  Mirror + Screen OFF + Stay Awake (-S -w)");
+    println!("  [3]  Smooth 60fps H.265 + No Audio + Keyboard");
+    println!("  [4]  Virtual Display 1080p + VLC");
+    println!("  [5]  Flex Display 16Mbps H.265 (Keep Active)");
+    println!("  [6]  Record Camera 1080p (H.265 MP4)");
+    println!("  [7]  Record Screen (MP4)");
+    println!("  [8]  Gamepad Mode (UHID)");
+    println!("  [9]  OTG Control (No Mirror, No USB Debugging)");
     println!("  --------------------------------------------------");
     println!("  [10] Go Wireless (USB -> Wi-Fi 5555)");
     println!("  [11] Connect Wireless (IP:Port)");
     println!("  [12] Pair Android 11+ (No USB)");
     println!("  [13] Stop Mirror Window");
     println!("  --------------------------------------------------");
-    println!("  [0]  Refresh & Reconnect");
+    println!("  [0]  Refresh Devices");
     println!("  [q]  Quit");
     println!("  --------------------------------------------------");
     if !last_msg.is_empty() {
         println!("  {last_msg}");
         println!("  --------------------------------------------------");
-    }
-}
-
-#[cfg(windows)]
-fn send_ctrl(active: &Option<NativeMirror>, msg: ControlMsg, label: &str) -> String {
-    match active {
-        Some(m) => match &m.controller {
-            Some(ctrl) => {
-                if ctrl.push(msg) {
-                    format!("[ok] {label}")
-                } else {
-                    "[err] Control channel closed.".to_string()
-                }
-            }
-            None => "[warn] Control channel disabled.".to_string(),
-        },
-        None => "[warn] Mirror is not running. Press [0] to start.".to_string(),
     }
 }
 
@@ -167,7 +212,10 @@ fn read_line(stdin: &mut impl BufRead, prompt: &str) -> io::Result<String> {
 }
 
 fn is_back(input: &str) -> bool {
-    input.is_empty() || input.eq_ignore_ascii_case("b") || input.eq_ignore_ascii_case("back") || input == "0"
+    input.is_empty()
+        || input.eq_ignore_ascii_case("b")
+        || input.eq_ignore_ascii_case("back")
+        || input == "0"
 }
 
 fn read_or_back(stdin: &mut impl BufRead, prompt: &str) -> io::Result<Option<String>> {
@@ -179,33 +227,34 @@ fn read_or_back(stdin: &mut impl BufRead, prompt: &str) -> io::Result<Option<Str
     }
 }
 
-#[cfg(windows)]
 pub fn run_auto_mirror(opts: &Options) -> Result<()> {
     set_console_title("Phone Mirror");
 
     let adb = AdbClient::new(opts.serial.clone());
-    let server_jar = find_server_jar(opts.server_jar.as_deref());
-    let mut active: Option<NativeMirror> = None;
+    let engine_exe = ensure_gpu_engine_extracted();
+    let mut active: Option<ActiveMirror> = None;
 
     let mut devices = adb.list_devices().unwrap_or_default();
     let mut last_msg = String::new();
 
-    if let (Some(dev), Some(ref jar)) = (devices.iter().find(|d| d.state == "device"), &server_jar) {
+    if let Some(dev) = devices.iter().find(|d| d.state == "device") {
         let target = opts.serial.as_deref().unwrap_or(&dev.serial);
-        match start_native_mirror(&adb, target, jar, opts) {
-            Ok(m) => {
-                last_msg = format!("[ok] Connected to {}", m.device_name);
-                active = Some(m);
-            }
-            Err(e) => last_msg = format!("[err] {e}"),
-        }
+        last_msg = start_or_restart(
+            &mut active,
+            engine_exe.as_deref(),
+            Some(target),
+            dev.model.as_deref(),
+            &[],
+            "Normal Mirror",
+        );
     }
 
     let stdin_raw = io::stdin();
     let mut stdin = stdin_raw.lock();
+    let presets = all_presets();
 
     loop {
-        let has_phone = active.as_ref().map(|m| m.is_running()).unwrap_or(false)
+        let has_phone = active.as_mut().map(|m| m.is_running()).unwrap_or(false)
             || devices.iter().any(|d| d.state == "device");
 
         if !has_phone {
@@ -215,17 +264,16 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
             match choice.as_str() {
                 "1" | "0" => {
                     devices = adb.list_devices().unwrap_or_default();
-                    if let (Some(dev), Some(ref jar)) = (
-                        devices.iter().find(|d| d.state == "device"),
-                        &server_jar,
-                    ) {
-                        match start_native_mirror(&adb, &dev.serial, jar, opts) {
-                            Ok(m) => {
-                                last_msg = format!("[ok] Connected to {}", m.device_name);
-                                active = Some(m);
-                            }
-                            Err(e) => last_msg = format!("[err] {e}"),
-                        }
+                    if let Some(dev) = devices.iter().find(|d| d.state == "device") {
+                        let target = opts.serial.as_deref().unwrap_or(&dev.serial);
+                        last_msg = start_or_restart(
+                            &mut active,
+                            engine_exe.as_deref(),
+                            Some(target),
+                            dev.model.as_deref(),
+                            &[],
+                            "Normal Mirror",
+                        );
                     } else if let Some(unauth) = devices.iter().find(|d| d.state == "unauthorized") {
                         last_msg = format!(
                             "[warn] '{}' is unauthorized. Unlock phone and tap 'Allow USB debugging'.",
@@ -241,16 +289,18 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                     if let Some(addr) = read_or_back(&mut stdin, "  Phone IP[:Port] (b = Back) > ")? {
                         match adb.connect_wireless(&addr) {
                             Ok(msg) => {
-                                last_msg = format!("[ok] {msg}");
                                 devices = adb.list_devices().unwrap_or_default();
-                                if let (Some(dev), Some(ref jar)) = (
-                                    devices.iter().find(|d| d.state == "device"),
-                                    &server_jar,
-                                ) {
-                                    match start_native_mirror(&adb, &dev.serial, jar, opts) {
-                                        Ok(m) => active = Some(m),
-                                        Err(e) => last_msg = format!("[err] {e}"),
-                                    }
+                                if let Some(dev) = devices.iter().find(|d| d.state == "device") {
+                                    last_msg = start_or_restart(
+                                        &mut active,
+                                        engine_exe.as_deref(),
+                                        Some(&dev.serial),
+                                        dev.model.as_deref(),
+                                        &[],
+                                        "Wireless Mirror",
+                                    );
+                                } else {
+                                    last_msg = format!("[ok] {msg}");
                                 }
                             }
                             Err(e) => last_msg = format!("[err] {e}"),
@@ -267,6 +317,16 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                         }
                     }
                 }
+                "4" => {
+                    last_msg = start_or_restart(
+                        &mut active,
+                        engine_exe.as_deref(),
+                        None,
+                        None,
+                        &["--otg"],
+                        "OTG Mode",
+                    );
+                }
                 "q" | "Q" => break,
                 "" => {}
                 other => last_msg = format!("[warn] Invalid option '{other}'."),
@@ -274,42 +334,112 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
             continue;
         }
 
-        let current_serial = devices
-            .iter()
-            .find(|d| d.state == "device")
-            .map(|d| d.serial.clone());
+        let current_dev = devices.iter().find(|d| d.state == "device").cloned();
+        let current_serial = current_dev.as_ref().map(|d| d.serial.as_str());
+        let current_model = current_dev.as_ref().and_then(|d| d.model.as_deref());
 
         print_menu(&mut active, &devices, &last_msg);
         let choice = read_line(&mut stdin, "  Select > ")?;
         last_msg.clear();
 
         match choice.as_str() {
-            "1" => last_msg = send_ctrl(&active, ControlMsg::SetDisplayPower { on: false }, "Screen OFF"),
-            "2" => last_msg = send_ctrl(&active, ControlMsg::SetDisplayPower { on: true }, "Screen ON"),
-            "3" => last_msg = send_ctrl(&active, ControlMsg::RotateDevice, "Rotated"),
-            "4" => {
-                let _ = send_ctrl(&active, ControlMsg::BackOrScreenOn { action: KeyEventAction::Down }, "Back/Wake");
-                last_msg = send_ctrl(&active, ControlMsg::BackOrScreenOn { action: KeyEventAction::Up }, "Back/Wake sent");
+            "1" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    &[],
+                    "Normal Mirror",
+                );
             }
-            "5" => last_msg = send_ctrl(&active, ControlMsg::ExpandNotificationPanel, "Notification panel opened"),
-            "6" => last_msg = send_ctrl(&active, ControlMsg::ExpandSettingsPanel, "Settings panel opened"),
-            "7" => last_msg = send_ctrl(&active, ControlMsg::CollapsePanels, "Panels collapsed"),
-            "8" => last_msg = send_ctrl(&active, ControlMsg::ResetVideo, "Video reset"),
-            "9" => match &active {
-                Some(m) => {
-                    let prev = m.recording.load(Ordering::Relaxed);
-                    m.recording.store(!prev, Ordering::Relaxed);
-                    if !prev {
-                        *m.recorder_path.lock().unwrap() = Some(PathBuf::from("record.h264"));
-                        last_msg = "[ok] Recording STARTED -> record.h264".to_string();
-                    } else {
-                        last_msg = "[ok] Recording STOPPED.".to_string();
-                    }
+            "2" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    &["-S", "-w"],
+                    "Mirror + Screen OFF",
+                );
+            }
+            "3" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    presets[0].args,
+                    presets[0].title,
+                );
+            }
+            "4" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    presets[1].args,
+                    presets[1].title,
+                );
+            }
+            "5" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    presets[2].args,
+                    presets[2].title,
+                );
+            }
+            "6" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    presets[3].args,
+                    presets[3].title,
+                );
+            }
+            "7" => {
+                if let Some(fname) = read_or_back(&mut stdin, "  Filename e.g. screen.mp4 (b = Back) > ")? {
+                    last_msg = start_or_restart(
+                        &mut active,
+                        engine_exe.as_deref(),
+                        current_serial,
+                        current_model,
+                        &["-r", &fname],
+                        "Record Screen",
+                    );
                 }
-                None => last_msg = "[warn] No active mirror stream.".to_string(),
-            },
+            }
+            "8" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    current_serial,
+                    current_model,
+                    presets[6].args,
+                    presets[6].title,
+                );
+            }
+            "9" => {
+                last_msg = start_or_restart(
+                    &mut active,
+                    engine_exe.as_deref(),
+                    None,
+                    None,
+                    presets[5].args,
+                    presets[5].title,
+                );
+            }
             "10" => {
-                let dev_adb = AdbClient::with_path(adb.adb_path().to_path_buf(), current_serial);
+                let dev_adb = AdbClient::with_path(
+                    adb.adb_path().to_path_buf(),
+                    current_serial.map(str::to_string),
+                );
                 match dev_adb.enable_tcpip(5555) {
                     Ok(msg) => {
                         last_msg = match dev_adb.get_device_ip() {
@@ -350,21 +480,7 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
             }
             "0" => {
                 devices = adb.list_devices().unwrap_or_default();
-                if let (Some(dev), Some(ref jar)) = (
-                    devices.iter().find(|d| d.state == "device"),
-                    &server_jar,
-                ) {
-                    active = None;
-                    match start_native_mirror(&adb, &dev.serial, jar, opts) {
-                        Ok(m) => {
-                            last_msg = format!("[ok] Connected to {}", m.device_name);
-                            active = Some(m);
-                        }
-                        Err(e) => last_msg = format!("[err] {e}"),
-                    }
-                } else {
-                    last_msg = "[info] No phone found.".to_string();
-                }
+                last_msg = "[ok] Devices refreshed.".to_string();
             }
             "q" | "Q" => break,
             "" => {}
@@ -372,12 +488,5 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
         }
     }
 
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn run_auto_mirror(_opts: &Options) -> Result<()> {
-    set_console_title("Phone Mirror");
-    println!("Phone Mirror is currently Windows-only.");
     Ok(())
 }

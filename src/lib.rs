@@ -11,8 +11,6 @@ pub mod embedded_adb;
 pub mod error;
 pub mod fps_counter;
 pub mod menu;
-pub mod native_engine;
-pub mod native_window;
 pub mod options;
 pub mod packet_merger;
 pub mod presets;

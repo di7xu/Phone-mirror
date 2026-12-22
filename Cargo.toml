@@ -2,7 +2,7 @@
 name = "phone-mirror"
 version = "5.2.0"
 edition = "2021"
-description = "Native pure-Rust Phone Mirror v5.2 client with embedded ADB, OpenH264 decoding, and Win32 direct window"
+description = "Fast GPU-accelerated (D3D11VA) Android screen mirroring & wireless control tool built in Rust"
 license = "Apache-2.0"
 
 [[bin]]
@@ -12,9 +12,6 @@ path = "src/main.rs"
 [lib]
 name = "phone_mirror"
 path = "src/lib.rs"
-
-[dependencies]
-openh264 = "0.9"
 
 [profile.release]
 panic = "abort"
