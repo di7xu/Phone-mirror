@@ -43,6 +43,7 @@ mod win {
     const WM_RBUTTONDOWN: u32 = 0x0204;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_MOUSEWHEEL: u32 = 0x020A;
+    pub const WM_APP_FRAME: u32 = 0x8001;
     const IDC_ARROW: *const u16 = 32512 as *const u16;
     const DIB_RGB_COLORS: u32 = 0;
     const SRCCOPY: Dword = 0x00CC_0020;
@@ -155,6 +156,8 @@ mod win {
         fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> Bool;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult;
         fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> Bool;
+        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> Bool;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Bool;
         fn TranslateMessage(msg: *const Msg) -> Bool;
         fn DispatchMessageW(msg: *const Msg) -> Lresult;
         fn PostQuitMessage(exit_code: i32);
@@ -216,6 +219,7 @@ mod win {
         device_h: u16,
         last_aspect_w: u32,
         last_aspect_h: u32,
+        bars_dirty: bool,
         mouse_down: bool,
         closed: bool,
     }
@@ -310,13 +314,56 @@ mod win {
             }
             WM_ERASEBKGND => 1,
             WM_SIZE => {
+                state.bars_dirty = true;
                 InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
+            WM_APP_FRAME => {
+                let frame_info = state
+                    .frame
+                    .lock()
+                    .ok()
+                    .filter(|f| f.dirty)
+                    .map(|f| (f.width, f.height));
+                if let Some((fw, fh)) = frame_info {
+                    if fw != state.last_aspect_w || fh != state.last_aspect_h {
+                        state.last_aspect_w = fw;
+                        state.last_aspect_h = fh;
+                        state.device_w = fw as u16;
+                        state.device_h = fh as u16;
+                        state.bars_dirty = true;
+                        let (cw, ch) = fit_window_size(fw, fh);
+                        let mut rect = Rect {
+                            left: 0,
+                            top: 0,
+                            right: cw,
+                            bottom: ch,
+                        };
+                        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
+                        SetWindowPos(
+                            hwnd,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOMOVE | SWP_NOZORDER,
+                        );
+                    }
+                    let hdc = GetDC(hwnd);
+                    if !hdc.is_null() {
+                        blit_frame(hwnd, hdc, &state.frame, state.bars_dirty);
+                        state.bars_dirty = false;
+                        ReleaseDC(hwnd, hdc);
+                    }
+                }
                 0
             }
             WM_PAINT => {
                 let mut ps = std::mem::zeroed::<PaintStruct>();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 blit_frame(hwnd, hdc, &state.frame, true);
+                state.bars_dirty = false;
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -549,6 +596,7 @@ mod win {
                     device_h: init_h.max(1) as u16,
                     last_aspect_w: 0,
                     last_aspect_h: 0,
+                    bars_dirty: true,
                     mouse_down: false,
                     closed: false,
                 });
@@ -557,6 +605,33 @@ mod win {
                 ShowWindow(hwnd, SW_SHOW);
 
                 Some(Self { hwnd, state })
+            }
+        }
+
+        /// Thread-safe handle to wake the window immediately when a frame is decoded.
+        pub fn hwnd_raw(&self) -> usize {
+            self.hwnd as usize
+        }
+
+        pub fn notify_frame(hwnd_raw: usize) {
+            if hwnd_raw != 0 {
+                unsafe {
+                    PostMessageW(hwnd_raw as Hwnd, WM_APP_FRAME, 0, 0);
+                }
+            }
+        }
+
+        /// Blocking event loop: 0% CPU when idle, sub-ms wake on each decoded frame.
+        pub fn run_event_loop(&mut self) {
+            unsafe {
+                let mut msg = std::mem::zeroed::<Msg>();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if self.state.closed {
+                        break;
+                    }
+                }
             }
         }
 
@@ -572,46 +647,7 @@ mod win {
             }
         }
 
-        /// Automatically adjust window size whenever the phone resolution/orientation changes.
-        fn maybe_resize_for_frame(&mut self, fw: u32, fh: u32) {
-            if fw == 0 || fh == 0 {
-                return;
-            }
-            if fw == self.state.last_aspect_w && fh == self.state.last_aspect_h {
-                return;
-            }
-            self.state.last_aspect_w = fw;
-            self.state.last_aspect_h = fh;
-            self.state.device_w = fw as u16;
-            self.state.device_h = fh as u16;
-
-            let (cw, ch) = fit_window_size(fw, fh);
-            let mut rect = Rect {
-                left: 0,
-                top: 0,
-                right: cw,
-                bottom: ch,
-            };
-            unsafe {
-                AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
-                SetWindowPos(
-                    self.hwnd,
-                    ptr::null_mut(),
-                    0,
-                    0,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOMOVE | SWP_NOZORDER,
-                );
-                InvalidateRect(self.hwnd, ptr::null(), 0);
-            }
-        }
-
-        /// Process pending Win32 events and present the latest decoded frame.
-        /// Returns:
-        /// - `Some(true)` if a new frame was presented
-        /// - `Some(false)` if idle
-        /// - `None` if the user closed the window
+        /// Process pending Win32 events (kept for compatibility).
         pub fn pump_and_present(&mut self) -> Option<bool> {
             unsafe {
                 let mut msg = std::mem::zeroed::<Msg>();
@@ -624,23 +660,6 @@ mod win {
                 }
                 if self.state.closed {
                     return None;
-                }
-                let frame_info = self
-                    .state
-                    .frame
-                    .lock()
-                    .ok()
-                    .filter(|f| f.dirty)
-                    .map(|f| (f.width, f.height));
-
-                if let Some((fw, fh)) = frame_info {
-                    self.maybe_resize_for_frame(fw, fh);
-                    let hdc = GetDC(self.hwnd);
-                    if !hdc.is_null() {
-                        blit_frame(self.hwnd, hdc, &self.state.frame, true);
-                        ReleaseDC(self.hwnd, hdc);
-                    }
-                    return Some(true);
                 }
             }
             Some(false)

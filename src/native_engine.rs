@@ -12,8 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
 
 #[cfg(windows)]
 use openh264::decoder::Decoder;
@@ -150,13 +148,13 @@ pub fn start_native_mirror(
     // Use H.264 for pure-Rust OpenH264 decoding and disable audio for minimal latency.
     native_opts.video_codec = "h264".to_string();
     native_opts.audio = false;
-    // Balance sharpness & ultra-low latency for software H.264 decoding:
-    // 1440px longest edge keeps text sharp on 1080p laptops while cutting pixel count ~44% vs 1920px.
+    // Balance sharpness & low latency for CPU H.264 decoding:
+    // 1280px longest edge keeps text crisp in a laptop window while slashing decode/convert CPU.
     if native_opts.max_size.is_none() {
-        native_opts.max_size = Some(1440);
+        native_opts.max_size = Some(1280);
     }
     if native_opts.video_bit_rate.is_none() {
-        native_opts.video_bit_rate = Some(6_000_000);
+        native_opts.video_bit_rate = Some(5_000_000);
     }
     if native_opts.max_fps.is_none() {
         native_opts.max_fps = Some(60);
@@ -204,13 +202,14 @@ pub fn start_native_mirror(
     }));
 
     let dev_size = Arc::new(Mutex::new((540u16, 1200u16)));
+    let hwnd_atomic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    // Thread 1: Native Win32 window + mouse/touch/scroll loop
+    // Thread 1: Native Win32 window (0% idle CPU event loop via GetMessageW)
     {
         let win_frame = Arc::clone(&shared_frame);
         let win_ctrl = ctrl_handle.clone();
         let win_running = Arc::clone(&running);
-        let win_size = Arc::clone(&dev_size);
+        let win_hwnd = Arc::clone(&hwnd_atomic);
         let title = format!("Phone Mirror — {device_name}");
 
         thread::spawn(move || {
@@ -219,29 +218,20 @@ pub fn start_native_mirror(
                 win_running.store(false, Ordering::Relaxed);
                 return;
             };
-
-            while win_running.load(Ordering::Relaxed) {
-                if let Ok((w, h)) = win_size.lock().map(|g| *g) {
-                    win.set_device_size(w, h);
-                }
-                match win.pump_and_present() {
-                    Some(true) => {} // presented a fresh frame — loop immediately with zero sleep
-                    Some(false) => thread::sleep(Duration::from_millis(1)),
-                    None => {
-                        win_running.store(false, Ordering::Relaxed);
-                        break;
-                    }
-                }
-            }
+            win_hwnd.store(win.hwnd_raw(), Ordering::Release);
+            win.run_event_loop();
+            win_hwnd.store(0, Ordering::Release);
+            win_running.store(false, Ordering::Relaxed);
         });
     }
 
-    // Thread 2: Demuxer + OpenH264 decoder + YUV->BGRA + optional recorder
+    // Thread 2: Demuxer + OpenH264 decoder + 2x2 YUV->BGRA + instant frame wake
     if let Some(ref video_sock) = session.video_socket {
         let mut reader = video_sock.try_clone()?;
         let dec_frame = Arc::clone(&shared_frame);
         let dec_running = Arc::clone(&running);
         let dec_size = Arc::clone(&dev_size);
+        let dec_hwnd = Arc::clone(&hwnd_atomic);
         let rec_flag = Arc::clone(&recording);
         let rec_path = Arc::clone(&recorder_path);
         let print_fps = native_opts.print_fps;
@@ -315,8 +305,9 @@ pub fn start_native_mirror(
                                 frame.height = h;
                                 frame.dirty = true;
                             }
+                            NativeWindow::notify_frame(dec_hwnd.load(Ordering::Acquire));
                             if let Some((rendered, skipped)) = fps.add_rendered_frame() {
-                                println!("[native-rs] {rendered} fps ({skipped} skipped)");
+                                println!("[phone-mirror] {rendered} fps ({skipped} skipped)");
                             }
                         }
                     }
