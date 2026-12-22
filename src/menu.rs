@@ -3,6 +3,8 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use crate::adb::{AdbClient, AdbDevice};
 use crate::embedded_adb::ensure_gpu_engine_extracted;
@@ -92,9 +94,30 @@ fn spawn_gpu_mirror(
     for arg in extra_args {
         cmd.arg(arg);
     }
-    // Silence noisy child stdout/stderr so our terminal menu stays crisp.
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let child = cmd.spawn()?;
+    // Silence noisy child stdout; keep stderr piped to a temp file so we can report real errors if startup fails.
+    let err_log = std::env::temp_dir().join("phone_mirror_engine_err.log");
+    let stderr_cfg = std::fs::File::create(&err_log)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    cmd.stdout(Stdio::null()).stderr(stderr_cfg);
+    let mut child = cmd.spawn()?;
+
+    // Brief check to catch immediate startup failures (bad flags, missing OTG device, etc.)
+    thread::sleep(Duration::from_millis(300));
+    if let Ok(Some(status)) = child.try_wait() {
+        let details = std::fs::read_to_string(&err_log)
+            .unwrap_or_default()
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("engine exited immediately")
+            .trim()
+            .to_string();
+        return Err(crate::error::MirrorError::Adb(format!(
+            "{label} failed ({status}): {details}"
+        )));
+    }
+
     Ok(ActiveMirror {
         label: label.to_string(),
         serial: serial.unwrap_or("OTG").to_string(),
@@ -115,6 +138,8 @@ fn start_or_restart(
     };
     if let Some(ref mut prev) = active {
         prev.stop();
+        // Give ADB / device server a moment to release the previous socket cleanly.
+        thread::sleep(Duration::from_millis(250));
     }
     *active = None;
     match spawn_gpu_mirror(exe, serial, model, args, label) {
@@ -404,7 +429,12 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                 );
             }
             "7" => {
-                if let Some(fname) = read_or_back(&mut stdin, "  Filename e.g. screen.mp4 (b = Back) > ")? {
+                if let Some(raw) = read_or_back(&mut stdin, "  Filename e.g. screen.mp4 (b = Back) > ")? {
+                    let fname = if raw.contains('.') {
+                        raw
+                    } else {
+                        format!("{raw}.mp4")
+                    };
                     last_msg = start_or_restart(
                         &mut active,
                         engine_exe.as_deref(),
