@@ -127,6 +127,7 @@ mod win {
 
     #[link(name = "user32")]
     extern "system" {
+        fn LoadIconW(instance: Hinstance, icon_name: *const u16) -> Hcursor;
         fn RegisterClassExW(wc: *const WndClassExW) -> Atom;
         fn CreateWindowExW(
             ex_style: Dword,
@@ -409,6 +410,7 @@ mod win {
             unsafe {
                 let h_instance = GetModuleHandleW(ptr::null());
                 let class_name = to_wide("PhoneMirrorNativeWindow");
+                let h_icon = LoadIconW(h_instance, 1usize as *const u16);
                 let wc = WndClassExW {
                     cb_size: std::mem::size_of::<WndClassExW>() as u32,
                     style: 0,
@@ -416,12 +418,12 @@ mod win {
                     cb_cls_extra: 0,
                     cb_wnd_extra: 0,
                     h_instance,
-                    h_icon: ptr::null_mut(),
+                    h_icon,
                     h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
                     hbr_background: ptr::null_mut(),
                     lpsz_menu_name: ptr::null(),
                     lpsz_class_name: class_name.as_ptr(),
-                    h_icon_sm: ptr::null_mut(),
+                    h_icon_sm: h_icon,
                 };
                 RegisterClassExW(&wc);
 
