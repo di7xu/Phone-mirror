@@ -36,8 +36,13 @@ fn set_console_title(title: &str) {
     let _ = io::stdout().flush();
 }
 
+fn clear_screen() {
+    print!("\x1b[2J\x1b[H");
+    let _ = io::stdout().flush();
+}
+
 fn print_banner() {
-    println!();
+    clear_screen();
     println!("  +--------------------------------------------------+");
     println!("  |                 PHONE MIRROR                     |");
     println!("  |  {GITHUB_URL:<48}|");
@@ -70,7 +75,7 @@ fn print_devices(devices: &[AdbDevice]) {
     }
 }
 
-fn print_waiting_menu(devices: &[AdbDevice]) {
+fn print_waiting_menu(devices: &[AdbDevice], last_msg: &str) {
     print_banner();
     println!("  Status  : Waiting for Phone...");
     print_devices(devices);
@@ -80,10 +85,14 @@ fn print_waiting_menu(devices: &[AdbDevice]) {
     println!("  [3]  Pair Android 11+ (No USB)");
     println!("  [q]  Quit");
     println!("  --------------------------------------------------");
+    if !last_msg.is_empty() {
+        println!("  {last_msg}");
+        println!("  --------------------------------------------------");
+    }
 }
 
 #[cfg(windows)]
-fn print_menu(active: &mut Option<NativeMirror>, devices: &[AdbDevice]) {
+fn print_menu(active: &mut Option<NativeMirror>, devices: &[AdbDevice], last_msg: &str) {
     print_banner();
     let running_info = active.as_ref().and_then(|m| {
         if m.is_running() {
@@ -126,22 +135,26 @@ fn print_menu(active: &mut Option<NativeMirror>, devices: &[AdbDevice]) {
     println!("  [0]  Refresh & Reconnect");
     println!("  [q]  Quit");
     println!("  --------------------------------------------------");
+    if !last_msg.is_empty() {
+        println!("  {last_msg}");
+        println!("  --------------------------------------------------");
+    }
 }
 
 #[cfg(windows)]
-fn send_ctrl(active: &Option<NativeMirror>, msg: ControlMsg, label: &str) {
+fn send_ctrl(active: &Option<NativeMirror>, msg: ControlMsg, label: &str) -> String {
     match active {
         Some(m) => match &m.controller {
             Some(ctrl) => {
                 if ctrl.push(msg) {
-                    println!("  [ok] {label}");
+                    format!("[ok] {label}")
                 } else {
-                    println!("  [err] Control channel closed.");
+                    "[err] Control channel closed.".to_string()
                 }
             }
-            None => println!("  [warn] Control channel disabled."),
+            None => "[warn] Control channel disabled.".to_string(),
         },
-        None => println!("  [warn] Mirror is not running. Press [0] to start."),
+        None => "[warn] Mirror is not running. Press [0] to start.".to_string(),
     }
 }
 
@@ -160,7 +173,6 @@ fn is_back(input: &str) -> bool {
 fn read_or_back(stdin: &mut impl BufRead, prompt: &str) -> io::Result<Option<String>> {
     let val = read_line(stdin, prompt)?;
     if is_back(&val) {
-        println!("  [back] Returned to menu.");
         Ok(None)
     } else {
         Ok(Some(val))
@@ -176,12 +188,16 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
     let mut active: Option<NativeMirror> = None;
 
     let mut devices = adb.list_devices().unwrap_or_default();
+    let mut last_msg = String::new();
 
     if let (Some(dev), Some(ref jar)) = (devices.iter().find(|d| d.state == "device"), &server_jar) {
         let target = opts.serial.as_deref().unwrap_or(&dev.serial);
         match start_native_mirror(&adb, target, jar, opts) {
-            Ok(m) => active = Some(m),
-            Err(e) => println!("  [err] {e}"),
+            Ok(m) => {
+                last_msg = format!("[ok] Connected to {}", m.device_name);
+                active = Some(m);
+            }
+            Err(e) => last_msg = format!("[err] {e}"),
         }
     }
 
@@ -193,8 +209,9 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
             || devices.iter().any(|d| d.state == "device");
 
         if !has_phone {
-            print_waiting_menu(&devices);
+            print_waiting_menu(&devices, &last_msg);
             let choice = read_line(&mut stdin, "  Select > ")?;
+            last_msg.clear();
             match choice.as_str() {
                 "1" | "0" => {
                     devices = adb.list_devices().unwrap_or_default();
@@ -203,28 +220,28 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                         &server_jar,
                     ) {
                         match start_native_mirror(&adb, &dev.serial, jar, opts) {
-                            Ok(m) => active = Some(m),
-                            Err(e) => println!("  [err] {e}"),
+                            Ok(m) => {
+                                last_msg = format!("[ok] Connected to {}", m.device_name);
+                                active = Some(m);
+                            }
+                            Err(e) => last_msg = format!("[err] {e}"),
                         }
                     } else if let Some(unauth) = devices.iter().find(|d| d.state == "unauthorized") {
-                        println!(
-                            "  [warn] '{}' is unauthorized. Unlock phone and tap 'Allow USB debugging'.",
+                        last_msg = format!(
+                            "[warn] '{}' is unauthorized. Unlock phone and tap 'Allow USB debugging'.",
                             unauth.serial
                         );
                     } else if let Some(off) = devices.iter().find(|d| d.state == "offline") {
-                        println!(
-                            "  [warn] '{}' is offline. Replug USB cable.",
-                            off.serial
-                        );
+                        last_msg = format!("[warn] '{}' is offline. Replug USB cable.", off.serial);
                     } else {
-                        println!("  [info] No phone found. Check USB cable & USB Debugging.");
+                        last_msg = "[info] No phone found. Check USB cable & USB Debugging.".to_string();
                     }
                 }
                 "2" => {
                     if let Some(addr) = read_or_back(&mut stdin, "  Phone IP[:Port] (b = Back) > ")? {
                         match adb.connect_wireless(&addr) {
                             Ok(msg) => {
-                                println!("  [ok] {msg}");
+                                last_msg = format!("[ok] {msg}");
                                 devices = adb.list_devices().unwrap_or_default();
                                 if let (Some(dev), Some(ref jar)) = (
                                     devices.iter().find(|d| d.state == "device"),
@@ -232,11 +249,11 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                                 ) {
                                     match start_native_mirror(&adb, &dev.serial, jar, opts) {
                                         Ok(m) => active = Some(m),
-                                        Err(e) => println!("  [err] {e}"),
+                                        Err(e) => last_msg = format!("[err] {e}"),
                                     }
                                 }
                             }
-                            Err(e) => println!("  [err] {e}"),
+                            Err(e) => last_msg = format!("[err] {e}"),
                         }
                     }
                 }
@@ -244,15 +261,15 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                     if let Some(addr) = read_or_back(&mut stdin, "  Pair IP:Port (b = Back) > ")? {
                         if let Some(code) = read_or_back(&mut stdin, "  6-digit Code (b = Back) > ")? {
                             match adb.pair_wireless(&addr, &code) {
-                                Ok(msg) => println!("  [ok] {msg}"),
-                                Err(e) => println!("  [err] {e}"),
+                                Ok(msg) => last_msg = format!("[ok] {msg}"),
+                                Err(e) => last_msg = format!("[err] {e}"),
                             }
                         }
                     }
                 }
                 "q" | "Q" => break,
                 "" => {}
-                other => println!("  [warn] Invalid option '{other}'."),
+                other => last_msg = format!("[warn] Invalid option '{other}'."),
             }
             continue;
         }
@@ -262,55 +279,55 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
             .find(|d| d.state == "device")
             .map(|d| d.serial.clone());
 
-        print_menu(&mut active, &devices);
+        print_menu(&mut active, &devices, &last_msg);
         let choice = read_line(&mut stdin, "  Select > ")?;
+        last_msg.clear();
 
         match choice.as_str() {
-            "1" => send_ctrl(&active, ControlMsg::SetDisplayPower { on: false }, "Screen OFF"),
-            "2" => send_ctrl(&active, ControlMsg::SetDisplayPower { on: true }, "Screen ON"),
-            "3" => send_ctrl(&active, ControlMsg::RotateDevice, "Rotated"),
+            "1" => last_msg = send_ctrl(&active, ControlMsg::SetDisplayPower { on: false }, "Screen OFF"),
+            "2" => last_msg = send_ctrl(&active, ControlMsg::SetDisplayPower { on: true }, "Screen ON"),
+            "3" => last_msg = send_ctrl(&active, ControlMsg::RotateDevice, "Rotated"),
             "4" => {
-                send_ctrl(&active, ControlMsg::BackOrScreenOn { action: KeyEventAction::Down }, "Back/Wake DOWN");
-                send_ctrl(&active, ControlMsg::BackOrScreenOn { action: KeyEventAction::Up }, "Back/Wake UP");
+                let _ = send_ctrl(&active, ControlMsg::BackOrScreenOn { action: KeyEventAction::Down }, "Back/Wake");
+                last_msg = send_ctrl(&active, ControlMsg::BackOrScreenOn { action: KeyEventAction::Up }, "Back/Wake sent");
             }
-            "5" => send_ctrl(&active, ControlMsg::ExpandNotificationPanel, "Notification panel opened"),
-            "6" => send_ctrl(&active, ControlMsg::ExpandSettingsPanel, "Settings panel opened"),
-            "7" => send_ctrl(&active, ControlMsg::CollapsePanels, "Panels collapsed"),
-            "8" => send_ctrl(&active, ControlMsg::ResetVideo, "Video reset"),
+            "5" => last_msg = send_ctrl(&active, ControlMsg::ExpandNotificationPanel, "Notification panel opened"),
+            "6" => last_msg = send_ctrl(&active, ControlMsg::ExpandSettingsPanel, "Settings panel opened"),
+            "7" => last_msg = send_ctrl(&active, ControlMsg::CollapsePanels, "Panels collapsed"),
+            "8" => last_msg = send_ctrl(&active, ControlMsg::ResetVideo, "Video reset"),
             "9" => match &active {
                 Some(m) => {
                     let prev = m.recording.load(Ordering::Relaxed);
                     m.recording.store(!prev, Ordering::Relaxed);
                     if !prev {
                         *m.recorder_path.lock().unwrap() = Some(PathBuf::from("record.h264"));
-                        println!("  [ok] Recording STARTED -> record.h264");
+                        last_msg = "[ok] Recording STARTED -> record.h264".to_string();
                     } else {
-                        println!("  [ok] Recording STOPPED.");
+                        last_msg = "[ok] Recording STOPPED.".to_string();
                     }
                 }
-                None => println!("  [warn] No active mirror stream."),
+                None => last_msg = "[warn] No active mirror stream.".to_string(),
             },
             "10" => {
                 let dev_adb = AdbClient::with_path(adb.adb_path().to_path_buf(), current_serial);
                 match dev_adb.enable_tcpip(5555) {
                     Ok(msg) => {
-                        println!("  [ok] {msg}");
-                        match dev_adb.get_device_ip() {
-                            Ok(Some(ip)) => println!("  [info] Phone IP: {ip}:5555 — unplug USB and select [11]."),
-                            _ => println!("  [info] TCP/IP ON. Check phone Wi-Fi IP and select [11]."),
-                        }
+                        last_msg = match dev_adb.get_device_ip() {
+                            Ok(Some(ip)) => format!("[ok] {msg} | Phone IP: {ip}:5555 — unplug USB and select [11]."),
+                            _ => format!("[ok] {msg} | Check phone Wi-Fi IP and select [11]."),
+                        };
                     }
-                    Err(e) => println!("  [err] {e}"),
+                    Err(e) => last_msg = format!("[err] {e}"),
                 }
             }
             "11" => {
                 if let Some(addr) = read_or_back(&mut stdin, "  Phone IP[:Port] (b = Back) > ")? {
                     match adb.connect_wireless(&addr) {
                         Ok(msg) => {
-                            println!("  [ok] {msg}");
+                            last_msg = format!("[ok] {msg}");
                             devices = adb.list_devices().unwrap_or_default();
                         }
-                        Err(e) => println!("  [err] {e}"),
+                        Err(e) => last_msg = format!("[err] {e}"),
                     }
                 }
             }
@@ -318,8 +335,8 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                 if let Some(addr) = read_or_back(&mut stdin, "  Pair IP:Port (b = Back) > ")? {
                     if let Some(code) = read_or_back(&mut stdin, "  6-digit Code (b = Back) > ")? {
                         match adb.pair_wireless(&addr, &code) {
-                            Ok(msg) => println!("  [ok] {msg}"),
-                            Err(e) => println!("  [err] {e}"),
+                            Ok(msg) => last_msg = format!("[ok] {msg}"),
+                            Err(e) => last_msg = format!("[err] {e}"),
                         }
                     }
                 }
@@ -329,7 +346,7 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                     m.stop();
                 }
                 active = None;
-                println!("  [ok] Mirror stopped.");
+                last_msg = "[ok] Mirror stopped.".to_string();
             }
             "0" => {
                 devices = adb.list_devices().unwrap_or_default();
@@ -339,14 +356,19 @@ pub fn run_auto_mirror(opts: &Options) -> Result<()> {
                 ) {
                     active = None;
                     match start_native_mirror(&adb, &dev.serial, jar, opts) {
-                        Ok(m) => active = Some(m),
-                        Err(e) => println!("  [err] {e}"),
+                        Ok(m) => {
+                            last_msg = format!("[ok] Connected to {}", m.device_name);
+                            active = Some(m);
+                        }
+                        Err(e) => last_msg = format!("[err] {e}"),
                     }
+                } else {
+                    last_msg = "[info] No phone found.".to_string();
                 }
             }
             "q" | "Q" => break,
             "" => {}
-            other => println!("  [warn] Invalid option '{other}'."),
+            other => last_msg = format!("[warn] Invalid option '{other}'."),
         }
     }
 
